@@ -16,9 +16,10 @@ struct unhvecApp: App {
     init() {
         UserDefaults.standard.register(defaults: [
             "quality": "same", "fixedMbps": 8.0, "outMode": "sub", "customDir": "",
-            "suffix": "-h264", "replace": false, "keepDate": true, "notify": true,
+            "nameFormat": true, "nameSize": true, "replace": false, "keepDate": true, "notify": true,
             "menuBar": true, "quitDone": false, "encoder": "auto", "resolution": "orig",
             "audio": "aac", "skipH264": true, "skipDone": true, "crf": 22,
+            "container": "mp4", "codec": "h264", "fps": "orig",
         ])
     }
 
@@ -32,7 +33,10 @@ struct unhvecApp: App {
         MenuBarExtra(isInserted: Binding(get: { menuBar && conv.running }, set: { _ in })) {
             MenuPanel().environmentObject(conv)
         } label: {
-            Text("unhvec \(Int(conv.overallProgress * 100))%")
+            HStack {
+                Image(systemName: "film").accessibilityLabel("unhvec")
+                Text("\(Int(conv.overallProgress * 100))%")
+            }
         }
         .menuBarExtraStyle(.window)
     }
@@ -42,7 +46,7 @@ final class UIState: ObservableObject {
     @Published var showOptions = false
     @Published var showImporter = false
     @Published var targeted = false
-    @Published var advanced = false
+    @Published var confirmReplace = false
 }
 
 struct MenuPanel: View {
@@ -68,8 +72,15 @@ struct MenuPanel: View {
 struct ContentView: View {
     @EnvironmentObject var conv: Converter
     @AppStorage("quality") private var quality = "same"
+    @AppStorage("fixedMbps") private var fixedMbps = 8.0
     @AppStorage("outMode") private var outMode = "sub"
     @AppStorage("customDir") private var customDir = ""
+    @AppStorage("resolution") private var resolution = "orig"
+    @AppStorage("fps") private var fps = "orig"
+    @AppStorage("codec") private var codec = "h264"
+    @AppStorage("container") private var container = "mp4"
+    @AppStorage("skipH264") private var skipH264 = true
+    @AppStorage("replace") private var replace = false
     @StateObject private var ui = UIState()
 
     var body: some View {
@@ -88,6 +99,14 @@ struct ContentView: View {
             ToolbarItem { Button("Options…") { ui.showOptions = true } }
         }
         .sheet(isPresented: $ui.showOptions) { OptionsSheet() }
+        .onChange(of: resolution) { conv.requeueSkipped() }
+        .onChange(of: fps) { conv.requeueSkipped() }
+        .onChange(of: codec) { conv.requeueSkipped() }
+        .confirmationDialog("Replace originals with reduced copies?", isPresented: $ui.confirmReplace) {
+            Button("Replace originals", role: .destructive) { conv.start() }
+        } message: {
+            Text("Videos above the chosen size or frame rate will be reduced and their originals moved to the Bin. To keep them, turn off “Replace originals” in Options.")
+        }
         .fileImporter(isPresented: $ui.showImporter, allowedContentTypes: [.movie, .folder], allowsMultipleSelection: true) { r in
             if case .success(let urls) = r { conv.add(urls) }
         }
@@ -161,7 +180,7 @@ struct ContentView: View {
     private var list: some View {
         List(selection: $conv.selection) {
             ForEach(conv.items) { it in
-                Row(item: it)
+                Row(item: it, settings: OutputSettings(codec: codec, resolution: resolution, fps: fps, skipSame: skipH264))
                     .listRowInsets(EdgeInsets())
                     .tag(it.id)
                     .contextMenu {
@@ -183,47 +202,125 @@ struct ContentView: View {
     private var outLabel: String {
         switch outMode {
         case "beside": return "Same folder"
-        case "custom": return customDir.isEmpty ? "h264-out" : URL(fileURLWithPath: customDir).lastPathComponent
-        default: return "h264-out"
+        case "custom": return customDir.isEmpty ? outFolderName : URL(fileURLWithPath: customDir).lastPathComponent
+        default: return outFolderName
         }
     }
 
-    private var bottomBar: some View {
-        HStack(spacing: 10) {
-            Text("Quality")
-            Picker("Quality", selection: $quality) {
-                Text("Same as original").tag("same")
-                Text("Original +30%").tag("plus30")
-                Text("Smaller file").tag("balanced")
-                Text("Fixed bitrate").tag("fixed")
+    /// A size is worth offering if it would shrink something (or we don't know yet).
+    private func canShrink(to size: String) -> Bool {
+        conv.items.isEmpty || conv.items.contains { !$0.probed || $0.target(size) != nil }
+    }
+
+    private func canLower(to rate: String) -> Bool {
+        conv.items.isEmpty || conv.items.contains { !$0.probed || $0.targetFPS(rate) != nil }
+    }
+
+    /// Includes the saved value in case it was typed in an older version.
+    private var bitrates: [Double] { Set([2, 4, 6, 8, 12, 16, 25, 50, 100, fixedMbps]).sorted() }
+
+    private var outputBox: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Text("Output").font(.system(size: 11, weight: .semibold)).foregroundStyle(.secondary)
+            Grid(alignment: .leading, horizontalSpacing: 10, verticalSpacing: 10) {
+                GridRow {
+                    Text("Format")
+                    HStack(spacing: 8) {
+                        Picker("Format", selection: $codec) {
+                            Text("H.264").tag("h264")
+                            Text("H.265").tag("hevc")
+                        }
+                        .labelsHidden().fixedSize()
+                        Picker("File type", selection: $container) {
+                            Text(".mp4").tag("mp4")
+                            Text(".mov").tag("mov")
+                        }
+                        .labelsHidden().fixedSize()
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    Text("Quality")
+                    HStack(spacing: 4) {
+                        Picker("Quality", selection: $quality) {
+                            Text("Same as original").tag("same")
+                            Text("Original +30%").tag("plus30")
+                            Text("Smaller file").tag("balanced")
+                            Text("Fixed bitrate").tag("fixed")
+                        }
+                        .labelsHidden().fixedSize()
+                        if quality == "fixed" {
+                            Picker("Bitrate", selection: $fixedMbps) {
+                                ForEach(bitrates, id: \.self) { Text("\($0.formatted()) Mbps").tag($0) }
+                            }
+                            .labelsHidden().fixedSize()
+                        }
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                }
+                GridRow {
+                    Text("Size")
+                    HStack(spacing: 8) {
+                    Menu(resolution == "orig" ? "Original" : "\(resolution)p") {
+                        ForEach(["orig", "2160", "1080", "720"], id: \.self) { size in
+                            Toggle(size == "orig" ? "Original" : "\(size)p",
+                                   isOn: Binding(get: { resolution == size }, set: { _ in resolution = size }))
+                                .disabled(size != "orig" && !canShrink(to: size))
+                        }
+                    }
+                    .fixedSize()
+                    .accessibilityLabel("Size")
+                    Menu(fps == "orig" ? "Original fps" : "\(fps) fps") {
+                        ForEach(["orig", "60", "30", "24"], id: \.self) { rate in
+                            Toggle(rate == "orig" ? "Original fps" : "\(rate) fps",
+                                   isOn: Binding(get: { fps == rate }, set: { _ in fps = rate }))
+                                .disabled(rate != "orig" && !canLower(to: rate))
+                        }
+                    }
+                    .fixedSize()
+                    .accessibilityLabel("Frame rate")
+                    }
+                    Text("Save to")
+                    Menu {
+                        Button("Folder “\(outFolderName)” next to original") { outMode = "sub" }
+                        Button("Same folder as original") { outMode = "beside" }
+                        Button("Choose folder…") { chooseFolder() }
+                    } label: { Label(outLabel.count > 24 ? outLabel.prefix(23) + "…" : outLabel, systemImage: "folder") }
+                    .fixedSize()
+                }
             }
-            .labelsHidden().fixedSize()
-            Text("Save to").padding(.leading, 6)
-            Menu {
-                Button("Folder “h264-out” next to original") { outMode = "sub" }
-                Button("Same folder as original") { outMode = "beside" }
-                Button("Choose folder…") { chooseFolder() }
-            } label: { Label(outLabel, systemImage: "folder") }
-            .fixedSize()
+            .padding(12)
+            .overlay(RoundedRectangle(cornerRadius: 8).stroke(Color.secondary.opacity(0.3)))
+        }
+        .disabled(conv.running)
+    }
+
+    private var bottomBar: some View {
+        VStack(spacing: 12) {
+            outputBox
+            actions
+        }
+        .font(.system(size: 13))
+        .padding(.horizontal, 16).padding(.vertical, 12)
+        .background(.bar)
+    }
+
+    private var actions: some View {
+        HStack(spacing: 10) {
+            if !conv.running, !conv.items.isEmpty { Button("Clear list") { conv.clear() } }
             Spacer()
-            Text(conv.useHardware ? (Tools.isAppleSilicon ? "Apple Silicon" : "Hardware encoder") : "Software encoder")
-                .font(.system(size: 12)).foregroundStyle(.green)
             if conv.running {
                 Text("\(Int(conv.overallProgress * 100))%").font(.system(size: 12)).monospacedDigit().foregroundStyle(.secondary)
                 if !conv.selection.isEmpty { Button("Remove \(conv.selection.count) selected") { conv.removeSelected() } }
                 Button("Cancel") { conv.cancel() }
             } else {
                 if !conv.selection.isEmpty { Button("Remove \(conv.selection.count) selected") { conv.removeSelected() } }
-                if !conv.items.isEmpty { Button("Clear list") { conv.clear() } }
-                Button("Convert") { conv.start() }
+                Button("Convert") {
+                    if replace, resolution != "orig" || fps != "orig", !conv.items.isEmpty { ui.confirmReplace = true } else { conv.start() }
+                }
                     .buttonStyle(.borderedProminent)
                     .keyboardShortcut(.defaultAction)
                     .disabled(Tools.ffmpeg == nil)
             }
         }
-        .font(.system(size: 13))
-        .padding(.horizontal, 16).frame(height: 56)
-        .background(.bar)
     }
 
     private func chooseFolder() {
@@ -236,6 +333,7 @@ struct ContentView: View {
 
 struct Row: View {
     let item: Item
+    let settings: OutputSettings
     var body: some View {
         HStack(spacing: 10) {
             VStack(alignment: .leading, spacing: 2) {
@@ -256,7 +354,7 @@ struct Row: View {
         case .done(let i, let o): Text("\(fmtSize(i)) → \(fmtSize(o))").font(.system(size: 11)).foregroundStyle(.secondary)
         case .skipped(let m): Text(m).font(.system(size: 11)).foregroundStyle(.secondary)
         case .failed(let m): Text(m).font(.system(size: 11)).foregroundStyle(.red).lineLimit(1)
-        default: Text(item.detail).font(.system(size: 11)).foregroundStyle(.secondary)
+        default: Text(item.detail(settings)).font(.system(size: 11)).foregroundStyle(.secondary)
         }
     }
 
@@ -281,11 +379,14 @@ struct Row: View {
     }
 }
 
+/// Only what isn't already in the main window's Output box.
 struct OptionsSheet: View {
     @Environment(\.dismiss) private var dismiss
-    @AppStorage("quality") private var quality = "same"
-    @AppStorage("fixedMbps") private var fixedMbps = 8.0
-    @AppStorage("suffix") private var suffix = "-h264"
+    @AppStorage("nameFormat") private var nameFormat = true
+    @AppStorage("nameSize") private var nameSize = true
+    @AppStorage("codec") private var codec = "h264"
+    @AppStorage("resolution") private var resolution = "orig"
+    @AppStorage("fps") private var fps = "orig"
     @AppStorage("replace") private var replace = false
     @AppStorage("keepDate") private var keepDate = true
     @AppStorage("notify") private var notify = true
@@ -294,89 +395,58 @@ struct OptionsSheet: View {
     @AppStorage("skipH264") private var skipH264 = true
     @AppStorage("skipDone") private var skipDone = true
     @AppStorage("encoder") private var encoder = "auto"
-    @AppStorage("resolution") private var resolution = "orig"
     @AppStorage("audio") private var audio = "aac"
     @AppStorage("crf") private var crf = 22
-    @StateObject private var ui = UIState()
+
+    private var sizeTitle: String {
+        let ending = sizeEnding(Int(resolution), fps: Int(fps))
+        return ending.isEmpty ? "Name ends with the new size, if resized" : "Name ends with \(ending)"
+    }
+
+    private var usesSoftware: Bool { encoder == "software" || (encoder == "auto" && !Tools.isAppleSilicon) }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 0) {
-            Text("Options").font(.system(size: 16, weight: .semibold)).padding(.bottom, 12)
-            ScrollView {
-            VStack(alignment: .leading, spacing: 14) {
-            group("Quality") {
-                Picker("", selection: $quality) {
-                    Text("Same as original — matches each file’s bitrate").tag("same")
-                    Text("Original +30% — closer match for HEVC").tag("plus30")
-                    Text("Smaller file").tag("balanced")
-                    Text("Fixed").tag("fixed")
+        VStack(spacing: 0) {
+            Form {
+                Section("Files") {
+                    Toggle("Name ends with \(formatEnding(codec))", isOn: $nameFormat)
+                    Toggle(sizeTitle, isOn: $nameSize)
+                    Toggle("Keep original creation date", isOn: $keepDate)
+                    Toggle("Replace originals (moves them to the Bin)", isOn: $replace)
                 }
-                .pickerStyle(.radioGroup).labelsHidden()
-                if quality == "fixed" {
-                    row("Bitrate") { TextField("", value: $fixedMbps, format: .number).textFieldStyle(.roundedBorder).frame(width: 60); Text("Mbps") }
+                Section("Skip") {
+                    Toggle("Files that already match the output settings", isOn: $skipH264)
+                    Toggle("Files already converted (lets you resume)", isOn: $skipDone)
                 }
-            }
-            group("Save") {
-                row("Name ends with") { TextField("", text: $suffix).textFieldStyle(.roundedBorder) }
-                Toggle("Replace originals (moves them to the Bin)", isOn: $replace)
-                Toggle("Keep original creation date", isOn: $keepDate)
-                Toggle("Skip files that are already H.264", isOn: $skipH264)
-                Toggle("Skip files already converted (lets you resume)", isOn: $skipDone)
-            }
-            group("When it’s done") {
-                Toggle("Show a notification", isOn: $notify)
-                Toggle("Show progress in the menu bar", isOn: $menuBar)
-                Toggle("Quit the app", isOn: $quitDone)
-            }
-            VStack(alignment: .leading, spacing: 6) {
-                Button { ui.advanced.toggle() } label: {
-                    HStack(spacing: 5) {
-                        Image(systemName: ui.advanced ? "chevron.down" : "chevron.right").font(.system(size: 9, weight: .bold))
-                        Text("ADVANCED").font(.system(size: 11, weight: .semibold))
-                    }.foregroundStyle(.secondary).contentShape(Rectangle())
-                }.buttonStyle(.plain)
-                if ui.advanced {
-                    boxed {
-                        row("Encoder") { Picker("", selection: $encoder) {
-                            Text("Automatic").tag("auto"); Text("Hardware").tag("hardware"); Text("Software").tag("software") }.labelsHidden().fixedSize() }
-                        row("Size") { Picker("", selection: $resolution) {
-                            Text("Original").tag("orig"); Text("1080p").tag("1080"); Text("720p").tag("720") }.labelsHidden().fixedSize() }
-                        row("Audio") { Picker("", selection: $audio) {
-                            Text("AAC 128k").tag("aac"); Text("Copy as is").tag("copy") }.labelsHidden().fixedSize() }
-                        row("Software quality (CRF)") { Stepper("\(crf)", value: $crf, in: 16...30) }
+                Section("Encoding") {
+                    Picker("Audio", selection: $audio) {
+                        Text("AAC 128k").tag("aac")
+                        Text("Copy as is").tag("copy")
                     }
-                } else {
-                    Text("Encoder, size, audio and speed. The defaults are fine for most people.")
-                        .font(.system(size: 12)).foregroundStyle(.secondary)
+                    Picker("Encoder", selection: $encoder) {
+                        Text("Automatic").tag("auto")
+                        Text("Hardware (faster)").tag("hardware")
+                        Text("Software (smaller files)").tag("software")
+                    }
+                    if usesSoftware {
+                        Stepper("“Smaller file” quality (CRF, lower is better): \(crf)", value: $crf, in: 16...30)
+                    }
+                }
+                Section("Progress") {
+                    Toggle("Show progress in the menu bar", isOn: $menuBar)
+                    Toggle("Notify me when it’s done", isOn: $notify)
+                    Toggle("Quit the app when it’s done", isOn: $quitDone)
                 }
             }
-            }
-            .padding(.trailing, 4)
-            }
+            .formStyle(.grouped)
+            Divider()
             HStack {
                 Text("Saved automatically").font(.system(size: 12)).foregroundStyle(.secondary)
                 Spacer()
                 Button("Done") { dismiss() }.buttonStyle(.borderedProminent).keyboardShortcut(.defaultAction)
-            }.padding(.top, 12)
+            }
+            .padding(.horizontal, 20).padding(.vertical, 12)
         }
-        .font(.system(size: 13))
-        .padding(22).frame(width: 500, height: ui.advanced ? 720 : 600)
-    }
-
-    private func group<C: View>(_ title: String, @ViewBuilder _ c: () -> C) -> some View {
-        VStack(alignment: .leading, spacing: 6) {
-            Text(title.uppercased()).font(.system(size: 11, weight: .semibold)).foregroundStyle(.secondary)
-            boxed(c)
-        }
-    }
-
-    private func boxed<C: View>(@ViewBuilder _ c: () -> C) -> some View {
-        VStack(alignment: .leading, spacing: 10) { c() }
-            .padding(12).frame(maxWidth: .infinity, alignment: .leading)
-            .overlay(RoundedRectangle(cornerRadius: 8).stroke(Color.secondary.opacity(0.3)))
-    }
-
-    private func row<C: View>(_ label: String, @ViewBuilder _ c: () -> C) -> some View {
-        HStack(spacing: 10) { Text(label).frame(width: 150, alignment: .leading); c().frame(maxWidth: .infinity, alignment: .leading) }
+        .frame(width: 480, height: usesSoftware ? 742 : 702)
     }
 }
