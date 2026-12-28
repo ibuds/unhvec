@@ -13,11 +13,46 @@ enum Tools {
         }
         return nil
     }
+    /// Older ffmpeg versions can't turn HDR into standard color without extra libraries.
+    static let canToneMap: Bool = {
+        guard let ffmpeg else { return false }
+        let p = Process(), out = Pipe()
+        p.executableURL = URL(fileURLWithPath: ffmpeg)
+        p.arguments = ["-hide_banner", "-h", "filter=scale"]
+        p.standardOutput = out
+        p.standardError = FileHandle.nullDevice
+        do { try p.run() } catch { return false }
+        let help = String(decoding: out.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
+        p.waitUntilExit()
+        return help.contains("out_transfer") && help.contains("perceptual")
+    }()
     #if arch(arm64)
     static let isAppleSilicon = true
     #else
     static let isAppleSilicon = false
     #endif
+}
+
+func codecName(_ c: String) -> String {
+    c == "hevc" ? "H.265" : c == "h264" ? "H.264" : c.uppercased()
+}
+
+/// The endings that can be added to a file's name, such as "-h264" and "-1080p-30fps".
+func formatEnding(_ codec: String) -> String { codec == "hevc" ? "-h265" : "-h264" }
+func sizeEnding(_ size: Int?, fps: Int?) -> String {
+    (size.map { "-\($0)p" } ?? "") + (fps.map { "-\($0)fps" } ?? "")
+}
+
+let outFolderName = "converted"
+/// Not searched when a folder is added, so finished copies aren't converted again. Includes the older names.
+let outFolderNames: Set<String> = [outFolderName, "h264-out", "h265-out"]
+
+/// The settings that decide whether a file needs work, and what its row says will happen.
+struct OutputSettings {
+    var codec = "h264"
+    var resolution = "orig"
+    var fps = "orig"
+    var skipSame = true
 }
 
 enum Status {
@@ -33,20 +68,59 @@ struct Item: Identifiable {
     let url: URL
     var status: Status = .waiting
     var codec = ""
+    var pixFmt = ""
+    var transfer = ""
     var width = 0
     var height = 0
+    var fps = 0.0
     var duration = 0.0
     var bitrate = 0.0
     var inSize: Int64 = 0
     var probed = false
     var outURL: URL?
+    var outTarget: Int?
+    var outFPS: Int?
+    var outCodec = ""
 
-    var detail: String {
+    /// More than 8 bits per color, which HDR needs.
+    var isHighBitDepth: Bool { ["10le", "12le", "16le"].contains { pixFmt.hasSuffix($0) } }
+
+    /// HLG (phones) or PQ (HDR10)
+    var isHDR: Bool { transfer == "arib-std-b67" || transfer == "smpte2084" }
+
+    /// H.264 players mostly ignore HDR and show it with wrong colors, so it gets standard color.
+    func toneMaps(to out: String) -> Bool { isHDR && out == "h264" && Tools.canToneMap }
+
+    /// The "1080" in 1080p. Using the shorter side makes it right for portrait and rotated videos too.
+    var shortSide: Int { min(width, height) }
+
+    /// The size to shrink to, or nil to keep the original size. Never enlarges.
+    func target(_ resolution: String) -> Int? {
+        guard let t = Int(resolution), shortSide > t else { return nil }
+        return t
+    }
+
+    /// The frame rate to lower to, or nil to keep the original. Never raises it. The 5% slack is
+    /// for phone videos, whose "30 fps" often averages slightly more.
+    func targetFPS(_ setting: String) -> Int? {
+        guard let t = Int(setting), fps > Double(t) * 1.05 else { return nil }
+        return t
+    }
+
+    func willSkip(_ s: OutputSettings) -> Bool {
+        s.skipSame && codec == s.codec && target(s.resolution) == nil && targetFPS(s.fps) == nil
+    }
+
+    func detail(_ s: OutputSettings) -> String {
+        let out = s.codec
         if !probed { return "Reading…" }
         if codec.isEmpty { return "Couldn’t read this file" }
-        var parts = [codec == "hevc" ? "HEVC" : codec == "h264" ? "H.264" : codec.uppercased()]
-        if height >= 2000 { parts.append("4K") } else if height > 0 { parts.append("\(height)p") }
+        var parts = [codec == out ? codecName(codec) : "\(codecName(codec)) → \(codecName(out))"]
+        if shortSide > 0 { parts.append("\(shortSide)p" + (target(s.resolution).map { " → \($0)p" } ?? "")) }
+        if let t = targetFPS(s.fps) { parts.append("\(Int(fps.rounded())) → \(t) fps") }
+        if toneMaps(to: out), !willSkip(s) { parts.append("HDR → SDR") }
         if duration > 0 { parts.append(fmtTime(duration)) }
+        if willSkip(s) { parts.append("already \(codecName(out)), will be skipped") }
         return parts.joined(separator: " · ")
     }
 }
@@ -69,14 +143,14 @@ final class Box: @unchecked Sendable {
     var value: String { lock.lock(); defer { lock.unlock() }; return s }
 }
 
-struct ProbeResult { var codec = ""; var w = 0; var h = 0; var dur = 0.0; var br = 0.0 }
+struct ProbeResult { var codec = ""; var pixFmt = ""; var transfer = ""; var w = 0; var h = 0; var fps = 0.0; var dur = 0.0; var br = 0.0 }
 
 func probe(_ url: URL) -> ProbeResult? {
     guard let fp = Tools.ffprobe else { return nil }
     let p = Process()
     p.executableURL = URL(fileURLWithPath: fp)
     p.arguments = ["-v", "error", "-select_streams", "v:0", "-show_entries",
-                   "stream=codec_name,width,height,bit_rate:format=duration,bit_rate",
+                   "stream=codec_name,pix_fmt,color_transfer,width,height,avg_frame_rate,bit_rate:format=duration,bit_rate",
                    "-of", "json", url.path]
     let out = Pipe()
     p.standardOutput = out
@@ -88,8 +162,12 @@ func probe(_ url: URL) -> ProbeResult? {
     var r = ProbeResult()
     if let s = (j["streams"] as? [[String: Any]])?.first {
         r.codec = s["codec_name"] as? String ?? ""
+        r.pixFmt = s["pix_fmt"] as? String ?? ""
+        r.transfer = s["color_transfer"] as? String ?? ""
         r.w = s["width"] as? Int ?? 0
         r.h = s["height"] as? Int ?? 0
+        let rate = (s["avg_frame_rate"] as? String ?? "").split(separator: "/").compactMap { Double($0) }
+        if rate.count == 2, rate[1] > 0 { r.fps = rate[0] / rate[1] }
         r.br = Double(s["bit_rate"] as? String ?? "") ?? 0
     }
     if let f = j["format"] as? [String: Any] {
@@ -108,8 +186,17 @@ final class Converter: ObservableObject {
     @Published var selection = Set<UUID>()
     private var procs: [UUID: Process] = [:]
     private var cancelled = false
+    private var replaceOriginals = false
     private var activity: NSObjectProtocol?
     private let d = UserDefaults.standard
+
+    private var resolution: String { d.string(forKey: "resolution") ?? "orig" }
+    private var fps: String { d.string(forKey: "fps") ?? "orig" }
+    private var settings: OutputSettings {
+        OutputSettings(codec: outCodec, resolution: resolution, fps: fps, skipSame: d.bool(forKey: "skipH264"))
+    }
+    private var container: String { d.string(forKey: "container") == "mov" ? "mov" : "mp4" }
+    private var outCodec: String { d.string(forKey: "codec") == "hevc" ? "hevc" : "h264" }
 
     var useHardware: Bool {
         switch d.string(forKey: "encoder") ?? "auto" {
@@ -153,7 +240,7 @@ final class Converter: ObservableObject {
             if isDir.boolValue {
                 if let en = fm.enumerator(at: u, includingPropertiesForKeys: nil,
                                           options: [.skipsHiddenFiles, .skipsPackageDescendants]) {
-                    for case let f as URL in en where videoExts.contains(f.pathExtension.lowercased()) && f.deletingLastPathComponent().lastPathComponent != "h264-out" {
+                    for case let f as URL in en where videoExts.contains(f.pathExtension.lowercased()) && !outFolderNames.contains(f.deletingLastPathComponent().lastPathComponent) {
                         found.append(f)
                     }
                 }
@@ -178,7 +265,7 @@ final class Converter: ObservableObject {
         guard let i = items.firstIndex(where: { $0.id == id }) else { return }
         items[i].probed = true
         if let r {
-            items[i].codec = r.codec; items[i].width = r.w; items[i].height = r.h
+            items[i].codec = r.codec; items[i].pixFmt = r.pixFmt; items[i].transfer = r.transfer; items[i].width = r.w; items[i].height = r.h; items[i].fps = r.fps
             items[i].duration = r.dur; items[i].bitrate = r.br
         }
     }
@@ -200,6 +287,12 @@ final class Converter: ObservableObject {
         items.removeAll { if case .waiting = $0.status { return false }; if case .converting = $0.status { return false }; return true }
     }
 
+    /// Skipped files may need work after the output settings change, so let their rows show the new plan.
+    func requeueSkipped() {
+        guard !running else { return }
+        for i in items.indices { if case .skipped = items[i].status { items[i].status = .waiting } }
+    }
+
     // MARK: running
 
     func start() {
@@ -207,12 +300,19 @@ final class Converter: ObservableObject {
         for i in items.indices {
             switch items[i].status {
             case .failed, .skipped: items[i].status = .waiting
+            case .done:
+                // Convert again if different output settings were picked since, and the original is still there.
+                let it = items[i]
+                if it.target(resolution) != it.outTarget || it.targetFPS(fps) != it.outFPS || it.outURL?.pathExtension != container || it.outCodec != outCodec,
+                   !it.willSkip(settings),
+                   FileManager.default.fileExists(atPath: it.url.path) { items[i].status = .waiting }
             default: break
             }
         }
         guard waitingCount > 0 else { return }
         running = true
         cancelled = false
+        replaceOriginals = d.bool(forKey: "replace")
         notice = nil
         activity = ProcessInfo.processInfo.beginActivity(options: [.userInitiated, .idleSystemSleepDisabled], reason: "Converting video")
         if d.bool(forKey: "notify") {
@@ -278,19 +378,16 @@ final class Converter: ObservableObject {
             item = items.first(where: { $0.id == id }) ?? item
         }
         if item.codec.isEmpty { set(id, .failed("Couldn’t read this file.")); return }
-        if d.bool(forKey: "skipH264"), item.codec == "h264" { set(id, .skipped("Already H.264, left as is")); return }
+        if item.willSkip(settings) {
+            let name = codecName(outCodec)
+            set(id, .skipped(resolution == "orig" && fps == "orig" ? "Already \(name), left as is" : "Already \(name) within the chosen size and frame rate, left as is"))
+            return
+        }
 
         let fm0 = FileManager.default
         let dir = outDir(item)
-        let plain = dir.appendingPathComponent(baseName(item) + ".mp4")
-        try? fm0.removeItem(atPath: plain.path + ".part")
-        if d.bool(forKey: "skipDone"), fm0.fileExists(atPath: plain.path) {
-            let u = plain
-            let od = await Task.detached { probe(u)?.dur ?? 0 }.value
-            if od > 0, abs(od - item.duration) <= max(1.5, item.duration * 0.02) {
-                set(id, .skipped("Already converted")); return
-            }
-        }
+        try? fm0.removeItem(atPath: dir.appendingPathComponent(baseName(item) + ".\(container)").path + ".part")
+        if d.bool(forKey: "skipDone"), await hasFinishedCopy(item, in: dir) { set(id, .skipped("Already converted")); return }
         try? fm0.createDirectory(at: dir, withIntermediateDirectories: true)
         var fs = statfs()
         if statfs(dir.path, &fs) == 0,
@@ -303,6 +400,9 @@ final class Converter: ObservableObject {
         let part = URL(fileURLWithPath: out.path + ".part")
         let args = buildArgs(item, output: part)
         let dur = item.duration
+        let target = item.target(resolution)
+        let targetFPS = item.targetFPS(fps)
+        let codec = outCodec
 
         let tail = Box()
         let status: Int32 = await withCheckedContinuation { cont in
@@ -359,9 +459,12 @@ final class Converter: ObservableObject {
             try? fm.setAttributes(keep, ofItemAtPath: out.path)
         }
         let outSize = (try? fm.attributesOfItem(atPath: out.path)[.size] as? Int64) ?? 0
-        if d.bool(forKey: "replace") { try? fm.trashItem(at: item.url, resultingItemURL: nil) }
+        if replaceOriginals { try? fm.trashItem(at: item.url, resultingItemURL: nil) }
         if let i = items.firstIndex(where: { $0.id == id }) {
             items[i].outURL = out
+            items[i].outTarget = target
+            items[i].outFPS = targetFPS
+            items[i].outCodec = codec
             items[i].status = .done(inSize: item.inSize, outSize: outSize)
         }
     }
@@ -369,7 +472,30 @@ final class Converter: ObservableObject {
     // MARK: ffmpeg setup
 
     func baseName(_ it: Item) -> String {
-        it.url.deletingPathExtension().lastPathComponent + (d.string(forKey: "suffix") ?? "-h264")
+        it.url.deletingPathExtension().lastPathComponent
+            + (d.bool(forKey: "nameFormat") ? formatEnding(outCodec) : "")
+            + (d.bool(forKey: "nameSize") ? sizeEnding(it.target(resolution), fps: it.targetFPS(fps)) : "")
+    }
+
+    /// Looks through "clip.mp4", "clip 2.mp4" and so on for a copy made with the current settings.
+    /// The name alone isn't enough, since it may leave out the format or size.
+    private func hasFinishedCopy(_ it: Item, in dir: URL) async -> Bool {
+        let base = baseName(it), ext = container, codec = outCodec
+        let short = it.target(resolution) ?? it.shortSide
+        let rate = it.targetFPS(fps).map(Double.init) ?? it.fps
+        return await Task.detached {
+            var n = 1
+            while true {
+                let u = dir.appendingPathComponent(n == 1 ? "\(base).\(ext)" : "\(base) \(n).\(ext)")
+                guard FileManager.default.fileExists(atPath: u.path) else { return false }
+                n += 1
+                if u.path.lowercased() == it.url.path.lowercased() { continue }
+                if let m = probe(u), m.dur > 0, m.codec == codec,
+                   abs(m.dur - it.duration) <= max(1.5, it.duration * 0.02),
+                   abs(min(m.w, m.h) - short) <= 1,
+                   rate == 0 || abs(m.fps - rate) <= rate * 0.1 { return true }
+            }
+        }.value
     }
 
     func outDir(_ it: Item) -> URL {
@@ -380,17 +506,17 @@ final class Converter: ObservableObject {
             if let c = d.string(forKey: "customDir"), !c.isEmpty { return URL(fileURLWithPath: c) }
         default: break
         }
-        return parent.appendingPathComponent("h264-out")
+        return parent.appendingPathComponent(outFolderName)
     }
 
     func outputURL(_ it: Item) -> URL {
         let fm = FileManager.default
         let base = baseName(it)
         let dir = outDir(it)
-        var u = dir.appendingPathComponent(base + ".mp4")
+        var u = dir.appendingPathComponent(base + ".\(container)")
         var n = 2
         while fm.fileExists(atPath: u.path) || fm.fileExists(atPath: u.path + ".part") || u == it.url {
-            u = dir.appendingPathComponent("\(base) \(n).mp4"); n += 1
+            u = dir.appendingPathComponent("\(base) \(n).\(container)"); n += 1
         }
         return u
     }
@@ -398,28 +524,56 @@ final class Converter: ObservableObject {
     func buildArgs(_ it: Item, output: URL) -> [String] {
         let hw = useHardware
         let q = d.string(forKey: "quality") ?? "same"
+        let target = it.target(resolution)
+        // Fewer pixels need fewer bits, so matching the original's bitrate means matching it per pixel.
+        // Dropping frames saves less than that, since the ones left differ more from each other.
+        let targetFPS = it.targetFPS(fps)
+        let shrink = (target.map { pow(Double($0) / Double(it.shortSide), 2) } ?? 1)
+            * (targetFPS.map { sqrt(Double($0) / it.fps) } ?? 1)
         var rate: Double? = nil
         switch q {
-        case "same": rate = it.bitrate > 0 ? it.bitrate : nil
-        case "plus30": rate = it.bitrate > 0 ? it.bitrate * 1.3 : nil
+        case "same": rate = it.bitrate > 0 ? it.bitrate * shrink : nil
+        case "plus30": rate = it.bitrate > 0 ? it.bitrate * 1.3 * shrink : nil
         case "fixed": rate = max(1, d.double(forKey: "fixedMbps")) * 1_000_000
         default: rate = nil
         }
         var a = ["-hide_banner", "-nostdin", "-y", "-loglevel", "error"]
         if hw { a += ["-hwaccel", "videotoolbox"] }
         a += ["-i", it.url.path, "-map", "0:v:0", "-map", "0:a?", "-map_metadata", "0"]
-        let res = d.string(forKey: "resolution") ?? "orig"
-        if res != "orig", let h = Int(res), it.height > h { a += ["-vf", "scale=-2:\(h)"] }
-        if hw {
+        var filters: [String] = []
+        if let f = targetFPS {
+            // 59.94 fps video goes to 29.97, not 30, so every second frame is dropped evenly.
+            let ntsc = abs(it.fps * 1.001 - (it.fps * 1.001).rounded()) < 0.005 && abs(it.fps - it.fps.rounded()) > 0.01
+            filters.append(ntsc ? "fps=\(f)000/1001" : "fps=\(f)")
+        }
+        var scale: [String] = []
+        if let t = target { scale += ["w='if(gt(iw,ih),-2,\(t))'", "h='if(gt(iw,ih),\(t),-2)'"] }
+        if it.toneMaps(to: outCodec) {
+            scale += ["out_color_matrix=bt709", "out_primaries=bt709", "out_transfer=bt709", "out_range=tv", "intent=perceptual"]
+        }
+        if !scale.isEmpty { filters.append("scale=" + scale.joined(separator: ":")) }
+        if !filters.isEmpty { a += ["-vf", filters.joined(separator: ",")] }
+        let crf = d.integer(forKey: "crf") == 0 ? 22 : d.integer(forKey: "crf")
+        let hevc = outCodec == "hevc"
+        // H.265 keeps 10-bit color (and so HDR). H.264 stays 8-bit so it plays everywhere.
+        let tenBit = hevc && it.isHighBitDepth
+        if hevc, hw {
+            a += ["-c:v", "hevc_videotoolbox", "-profile:v", tenBit ? "main10" : "main"]
+            a += rate != nil ? ["-b:v", String(Int(rate!))] : ["-q:v", "65"]
+        } else if hevc {
+            // x265 looks about the same as x264 at a CRF 5 higher.
+            a += ["-c:v", "libx265", "-preset", "medium", "-x265-params", "log-level=error"]
+            a += rate != nil ? ["-b:v", String(Int(rate!))] : ["-crf", String(crf + 5)]
+        } else if hw {
             a += ["-c:v", "h264_videotoolbox", "-profile:v", "high"]
             a += rate != nil ? ["-b:v", String(Int(rate!))] : ["-q:v", "65"]
         } else {
             a += ["-c:v", "libx264", "-preset", "medium"]
-            a += rate != nil ? ["-b:v", String(Int(rate!))] : ["-crf", String(d.integer(forKey: "crf") == 0 ? 22 : d.integer(forKey: "crf"))]
+            a += rate != nil ? ["-b:v", String(Int(rate!))] : ["-crf", String(crf)]
         }
-        a += ["-pix_fmt", "yuv420p", "-tag:v", "avc1"]
+        a += ["-pix_fmt", tenBit ? (hw ? "p010le" : "yuv420p10le") : "yuv420p", "-tag:v", hevc ? "hvc1" : "avc1"]
         if (d.string(forKey: "audio") ?? "aac") == "copy" { a += ["-c:a", "copy"] } else { a += ["-c:a", "aac", "-b:a", "128k"] }
-        a += ["-movflags", "+faststart", "-f", "mp4", "-progress", "pipe:1", "-nostats", output.path]
+        a += ["-movflags", "+faststart", "-f", container, "-progress", "pipe:1", "-nostats", output.path]
         return a
     }
 }

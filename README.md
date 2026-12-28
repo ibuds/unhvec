@@ -1,12 +1,17 @@
 # unhvec
 
-A small native macOS app that converts HEVC (H.265) videos to H.264 so they play everywhere. It's a SwiftUI front end for `ffmpeg`, using Apple's VideoToolbox hardware encoder on supported Macs.
+A small native macOS app that converts HEVC (H.265) videos to H.264 so they play everywhere. It can also resize videos and make H.265 ones. It's a SwiftUI front end for `ffmpeg`, using Apple's VideoToolbox hardware encoder on supported Macs.
 
 ## Features
 
 - Batch convert `.mov`, `.mp4` and `.m4v` files (or whole folders)
-- Skips files that are already H.264
-- Quality presets, fixed bitrate or CRF, optional downscaling, audio options
+- Outputs H.264 (default) or H.265, keeping 10-bit and HDR color in H.265
+- Converts HDR to standard color for H.264 (needs a recent ffmpeg)
+- Shrinks videos to 2160p, 1080p or 720p
+- Lowers the frame rate to 60, 30 or 24 fps
+- Saves as `.mp4` or `.mov`
+- Skips files that already match the output settings
+- Quality presets, fixed bitrate or CRF, audio options
 - Output next to the source, in a subfolder, or a custom folder; optional replace
 - Keeps original file dates, progress in the menu bar, notifications when done
 
